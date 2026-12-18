@@ -480,14 +480,17 @@ class SyntheticTests(unittest.TestCase):
 
     def test_sample_writes_compressed_frame(self):
         original = replay_tool.collect
+        original_lifts = replay_tool.collect_lifts
         replay_tool.collect = lambda: (
             {"tube": {"date": "test", "rows": []}},
             {"dlr": "URLError"},
         )
+        replay_tool.collect_lifts = lambda: (None, None)
         try:
             result = replay_tool.sample(self.root, BASE)
         finally:
             replay_tool.collect = original
+            replay_tool.collect_lifts = original_lifts
         saved = Path(result["saved"])
         self.assertTrue(saved.exists())
         self.assertEqual(saved.suffix, ".gz")
@@ -499,12 +502,15 @@ class SyntheticTests(unittest.TestCase):
 
     def test_sample_normalises_timezone_to_utc(self):
         original = replay_tool.collect
+        original_lifts = replay_tool.collect_lifts
         replay_tool.collect = lambda: ({}, {})
+        replay_tool.collect_lifts = lambda: (None, None)
         try:
             shifted = BASE.astimezone(timezone(timedelta(hours=2)))
             result = replay_tool.sample(self.root, shifted)
         finally:
             replay_tool.collect = original
+            replay_tool.collect_lifts = original_lifts
         saved = Path(result["saved"])
         self.assertEqual(saved.name, "sample-20261215T233000Z.json.gz")
         self.assertEqual(replay_tool.load_archive(self.root)[0]["captured"], BASE)
@@ -557,6 +563,171 @@ class CommandLineTests(unittest.TestCase):
         process = self.run_cli("replay", "London Bridge", "--at", "2026-12-16T23:10:00")
         self.assertNotEqual(process.returncode, 0)
         self.assertIn("timezone", process.stderr)
+
+    def test_ledger_cli_json_on_bundled_archive(self):
+        process = self.run_cli("ledger", "--json")
+        self.assertEqual(process.returncode, 0, process.stderr)
+        result = json.loads(process.stdout)
+        self.assertEqual(result["snapshots"], 198)
+        self.assertEqual(result["snapshots_with_lifts_feed"], 0)
+        self.assertEqual(result["conflict_episodes"], 2)
+        self.assertTrue(result["stations"])
+        by_station = {row["station"]: row for row in result["stations"]}
+        self.assertIn("London Bridge", by_station)
+        self.assertNotIn("Bridge", by_station)
+        self.assertEqual(
+            sum(1 for row in result["stations"] if "waterloo" in row["station_key"]),
+            1,
+        )
+        for row in result["stations"]:
+            self.assertAlmostEqual(
+                row["observed_hours"], row["observed_slots"] * 0.25, places=2
+            )
+
+
+class StepFreeLedgerTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.root = Path(self.temp.name)
+
+    def tearDown(self):
+        self.temp.cleanup()
+
+    def test_ledger_dedupes_station_across_modes_and_classifies_notices(self):
+        end = BASE + timedelta(hours=2)
+        # Same station reported in two feeds in the same frame counts as ONE slot
+        write_frame(
+            self.root,
+            BASE,
+            {
+                "overground": [
+                    notice(
+                        "Imperial Wharf: No Step Free Access - Step free access is not available due to a faulty lift.",
+                        BASE - timedelta(minutes=5),
+                        end,
+                        common="Imperial Wharf Rail Station",
+                    )
+                ],
+                "national-rail": [
+                    notice(
+                        "Imperial Wharf: No Step Free Access - Step free access is not available due to a faulty lift.",
+                        BASE - timedelta(minutes=5),
+                        end,
+                        common="Imperial Wharf Station",
+                    )
+                ],
+                "tube": [
+                    notice(
+                        "Canada Water: Until Spring 2027, no step-free access between street and ticket hall level.",
+                        BASE - timedelta(minutes=5),
+                        end,
+                        common="Canada Water Underground Station",
+                    )
+                ],
+            },
+        )
+        # Frame 2 carries the structured Disruptions/Lifts feed
+        frame2 = {
+            "at": (BASE + timedelta(minutes=15)).isoformat(),
+            "feeds": {
+                "tube": {
+                    "date": "test",
+                    "rows": [
+                        notice(
+                            "Canada Water: Until Spring 2027, no step-free access between street and ticket hall level.",
+                            BASE - timedelta(minutes=5),
+                            end,
+                            common="Canada Water Underground Station",
+                        )
+                    ],
+                }
+            },
+            "lifts": {
+                "date": "test",
+                "rows": [
+                    {
+                        "icsCode": "1000038",
+                        "naptanCode": "940GZZLUCWR",
+                        "stopPointName": "Canada Water Station",
+                        "outageStartArea": "Street",
+                        "outageEndArea": "TicketHall",
+                        "message": "Lift replacement work until Spring 2027.",
+                    }
+                ],
+            },
+            "errors": {},
+        }
+        (self.root / "frame-2.json.gz").write_bytes(
+            gzip.compress(json.dumps(frame2).encode())
+        )
+
+        result = replay_tool.step_free_ledger(self.root)
+        self.assertEqual(result["snapshots"], 2)
+        self.assertEqual(result["snapshots_with_lifts_feed"], 1)
+        by_key = {row["station_key"]: row for row in result["stations"]}
+        self.assertIn("imperial wharf", by_key)
+        self.assertEqual(by_key["imperial wharf"]["observed_slots"], 1)
+        self.assertEqual(by_key["imperial wharf"]["fault_or_staffing_slots"], 1)
+        self.assertEqual(by_key["imperial wharf"]["planned_works_slots"], 0)
+        self.assertIn("canada water", by_key)
+        self.assertEqual(by_key["canada water"]["observed_slots"], 2)
+        self.assertEqual(by_key["canada water"]["planned_works_slots"], 2)
+        self.assertEqual(by_key["canada water"]["structured_lift_slots"], 1)
+
+    def test_load_archive_rejects_bad_lifts_shape(self):
+        bad = {"at": BASE.isoformat(), "feeds": {}, "lifts": {"rows": "not-a-list"}, "errors": {}}
+        (self.root / "bad.json.gz").write_bytes(gzip.compress(json.dumps(bad).encode()))
+        with self.assertRaises(ValueError):
+            replay_tool.load_archive(self.root)
+
+    def test_sample_records_structured_lifts_feed(self):
+        orig_collect = replay_tool.collect
+        orig_lifts = replay_tool.collect_lifts
+        replay_tool.collect = lambda: ({"tube": {"date": "test", "rows": []}}, {})
+        replay_tool.collect_lifts = lambda: (
+            {"date": "test", "rows": [{"stopPointName": "Aldgate Station"}]},
+            None,
+        )
+        try:
+            result = replay_tool.sample(self.root, BASE)
+        finally:
+            replay_tool.collect = orig_collect
+            replay_tool.collect_lifts = orig_lifts
+        self.assertTrue(result["lifts_captured"])
+        frame = replay_tool.load_archive(self.root)[0]["frame"]
+        self.assertEqual(len(frame["lifts"]["rows"]), 1)
+
+    def test_sample_records_lifts_error_without_dropping_modes(self):
+        orig_collect = replay_tool.collect
+        orig_lifts = replay_tool.collect_lifts
+        replay_tool.collect = lambda: ({"tube": {"date": "test", "rows": []}}, {})
+        replay_tool.collect_lifts = lambda: (None, "URLError")
+        try:
+            result = replay_tool.sample(self.root, BASE)
+        finally:
+            replay_tool.collect = orig_collect
+            replay_tool.collect_lifts = orig_lifts
+        self.assertFalse(result["lifts_captured"])
+        self.assertEqual(result["errors"]["lifts"], "URLError")
+        self.assertIn("tube", result["feeds"])
+
+    def test_collect_lifts_parses_structured_list(self):
+        class FakeResponse:
+            headers = {"Date": "Fri, 18 Dec 2026 19:00:00 GMT"}
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def read(self):
+                return json.dumps([{"stopPointName": "Liverpool Street Station"}]).encode()
+
+        with mock.patch("urllib.request.urlopen", return_value=FakeResponse()):
+            feed, error = replay_tool.collect_lifts()
+        self.assertIsNone(error)
+        self.assertEqual(len(feed["rows"]), 1)
 
 
 if __name__ == "__main__":

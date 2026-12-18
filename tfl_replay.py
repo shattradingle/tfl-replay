@@ -41,6 +41,24 @@ PLACE_RE = re.compile(
     r"(?:entrance|exit|concourse|shops|ticket hall)"
 )
 STOP_PLACES = {"station", "this", "that", "main", "alternative", "the"}
+LIFTS_URL = "https://api.tfl.gov.uk/Disruptions/Lifts/"
+UNAVAILABLE_RE = re.compile(
+    r"no step[\s-]?free access|step[\s-]?free access is not available|"
+    r"manual boarding ramps? are not in service|ramp.{0,30}not in service",
+    re.I,
+)
+PLANNED_RE = re.compile(
+    r"planned maintenance|replacement work|\buntil\s+(?:spring|summer|autumn|winter|early|late|mid-|\d{4})",
+    re.I,
+)
+FAULT_RE = re.compile(
+    r"faulty lift|unavailability of (?:station )?staff|\bdue to a fault\b|not in service",
+    re.I,
+)
+LEDGER_CAVEAT = (
+    "Observed slots only; never extrapolated across gaps or failed reads. "
+    "Internal lift maintenance logs are separate (e.g. via TfL FOI)."
+)
 
 
 def _parse_time(value):
@@ -67,6 +85,13 @@ def load_archive(root):
                     not isinstance(row, dict) for row in rows
                 ):
                     raise TypeError(f"feed {mode!r} must hold a rows list of objects")
+            if "lifts" in frame:
+                lifts = frame["lifts"]
+                lift_rows = lifts.get("rows", []) if isinstance(lifts, dict) else None
+                if not isinstance(lift_rows, list) or any(
+                    not isinstance(row, dict) for row in lift_rows
+                ):
+                    raise TypeError("lifts feed must hold a rows list of objects")
         except (EOFError, KeyError, OSError, TypeError, ValueError) as exc:
             raise ValueError(f"{path.name}: {exc}") from exc
         frames.append({"path": path, "captured": captured, "frame": frame})
@@ -329,21 +354,157 @@ def coverage(root):
     }
 
 
+def _classify_notice(text):
+    if PLANNED_RE.search(text):
+        return "planned_works"
+    if FAULT_RE.search(text):
+        return "fault_or_staffing"
+    return "other"
+
+
+def _get_ledger_entry(entries, name, captured):
+    tokens = _station_tokens(name)
+    key = " ".join(tokens) or name.casefold()
+    entry = entries.setdefault(
+        key,
+        {
+            "station_key": key,
+            "labels": set(),
+            "slots": set(),
+            "planned_slots": set(),
+            "fault_slots": set(),
+            "other_slots": set(),
+            "lift_slots": set(),
+            "first_observed": captured,
+            "last_observed": captured,
+            "conflict_episodes": 0,
+        },
+    )
+    entry["labels"].add(name)
+    entry["last_observed"] = captured
+    return key, entry
+
+
+def _display_name(labels, fallback):
+    cleaned = sorted(
+        {_station_base(label).title() for label in labels if _station_base(label)},
+        key=lambda val: (len(val), val),
+    )
+    # Prefer the fuller "London Bridge" over bare "Bridge", but keep "Waterloo" concise.
+    if fallback == "bridge" and "London Bridge" in cleaned:
+        return "London Bridge"
+    return cleaned[0] if cleaned else fallback.title()
+
+
+def _ingest_ledger_frame(entries, idx, item, needle):
+    captured = item["captured"].isoformat()
+    seen_slots = {}
+    for _mode, common, text in _active_rows(item, needle):
+        if not UNAVAILABLE_RE.search(text):
+            continue
+        key, entry = _get_ledger_entry(entries, common, captured)
+        entry["slots"].add(idx)
+        seen_slots.setdefault(key, set()).add(_classify_notice(text))
+    for key, kinds in seen_slots.items():
+        if "planned_works" in kinds:
+            entries[key]["planned_slots"].add(idx)
+        if "fault_or_staffing" in kinds:
+            entries[key]["fault_slots"].add(idx)
+        if "other" in kinds:
+            entries[key]["other_slots"].add(idx)
+    lifts = item["frame"].get("lifts")
+    if not isinstance(lifts, dict):
+        return 0
+    for row in lifts.get("rows", []):
+        name = str(row.get("stopPointName") or "").strip()
+        if name and (not needle or needle in name.casefold()):
+            _key, entry = _get_ledger_entry(entries, name, captured)
+            entry["lift_slots"].add(idx)
+    return 1
+
+
+def step_free_ledger(root, station=None):
+    query = station.strip() if station else None
+    needle = query.casefold() if query else None
+    frames = load_archive(root)
+    cov = coverage(root)
+    conflicts = find_conflicts(root, station)
+    entries = {}
+    lifts_frames = sum(
+        _ingest_ledger_frame(entries, idx, item, needle)
+        for idx, item in enumerate(frames)
+    )
+    for episode in conflicts["episodes"]:
+        for key in entries:
+            if any(_same_station({key}, {label}) for label in episode["stations"]):
+                entries[key]["conflict_episodes"] += 1
+
+    interval_hours = INTERVAL.total_seconds() / 3600.0
+    stations = [
+        {
+            "station_key": e["station_key"],
+            "station": _display_name(e["labels"], e["station_key"]),
+            "labels": sorted(e["labels"]),
+            "observed_slots": len(e["slots"]),
+            "observed_hours": round(len(e["slots"]) * interval_hours, 2),
+            "planned_works_slots": len(e["planned_slots"]),
+            "fault_or_staffing_slots": len(e["fault_slots"]),
+            "other_slots": len(e["other_slots"]),
+            "structured_lift_slots": len(e["lift_slots"]),
+            "conflict_episodes": e["conflict_episodes"],
+            "first_observed": e["first_observed"],
+            "last_observed": e["last_observed"],
+        }
+        for e in entries.values()
+    ]
+    stations.sort(
+        key=lambda row: (
+            -row["conflict_episodes"],
+            -row["fault_or_staffing_slots"],
+            -row["observed_slots"],
+            row["station_key"],
+        )
+    )
+    return {
+        "station_query": query,
+        "snapshots": cov["snapshots"],
+        "complete_snapshots": sum(
+            1
+            for item in frames
+            if not (set(MODES) - set(item["frame"]["feeds"]))
+            and not item["frame"].get("errors")
+        ),
+        "snapshots_with_missing_feeds": cov["snapshots_with_missing_feeds"],
+        "snapshots_with_failed_feeds": cov["snapshots_with_failed_feeds"],
+        "snapshots_with_lifts_feed": lifts_frames,
+        "interval_minutes": cov["interval_minutes"],
+        "first": cov["first"],
+        "last": cov["last"],
+        "gaps": cov["missing"],
+        "conflict_episodes": len(conflicts["episodes"]),
+        "stations": stations,
+        "caveat": LEDGER_CAVEAT,
+        "attribution": ATTRIBUTION,
+    }
+
+
+def _fetch_json_list(url):
+    request = urllib.request.Request(url, headers={"User-Agent": "tfl-replay/1.0"})
+    with urllib.request.urlopen(request, timeout=10) as response:
+        rows = json.load(response)
+        if not isinstance(rows, list) or any(
+            not isinstance(row, dict) for row in rows
+        ):
+            raise ValueError("unexpected feed shape")
+        return {"date": response.headers.get("Date"), "rows": rows}
+
+
 def collect():
     feeds, errors = {}, {}
     for mode in MODES:
         url = f"https://api.tfl.gov.uk/StopPoint/Mode/{mode}/Disruption"
         try:
-            request = urllib.request.Request(
-                url, headers={"User-Agent": "tfl-replay/1.0"}
-            )
-            with urllib.request.urlopen(request, timeout=10) as response:
-                rows = json.load(response)
-                if not isinstance(rows, list) or any(
-                    not isinstance(row, dict) for row in rows
-                ):
-                    raise ValueError("unexpected feed shape")
-                feeds[mode] = {"date": response.headers.get("Date"), "rows": rows}
+            feeds[mode] = _fetch_json_list(url)
         except (
             urllib.error.URLError,
             http.client.HTTPException,
@@ -355,6 +516,19 @@ def collect():
     return feeds, errors
 
 
+def collect_lifts():
+    try:
+        return _fetch_json_list(LIFTS_URL), None
+    except (
+        urllib.error.URLError,
+        http.client.HTTPException,
+        TimeoutError,
+        OSError,
+        ValueError,
+    ) as exc:
+        return None, type(exc).__name__
+
+
 def sample(root, now=None):
     stem = now or datetime.now(UTC)
     if stem.utcoffset() is None:
@@ -363,7 +537,12 @@ def sample(root, now=None):
     root = Path(root)
     root.mkdir(parents=True, exist_ok=True)
     feeds, errors = collect()
+    lifts_feed, lifts_error = collect_lifts()
+    if lifts_error:
+        errors = {**errors, "lifts": lifts_error}
     frame = {"at": stem.isoformat(), "feeds": feeds, "errors": errors}
+    if lifts_feed is not None:
+        frame["lifts"] = lifts_feed
     path = root / f"sample-{stem.strftime('%Y%m%dT%H%M%SZ')}.json.gz"
     temporary = path.with_suffix(path.suffix + ".tmp")
     payload = json.dumps(frame, ensure_ascii=False).encode("utf-8")
@@ -371,6 +550,7 @@ def sample(root, now=None):
     temporary.replace(path)
     return {"saved": str(path), "captured": frame["at"],
             "feeds": sorted(feeds), "unavailable_feeds": sorted(set(MODES) - set(feeds)),
+            "lifts_captured": lifts_feed is not None,
             "errors": errors, "attribution": ATTRIBUTION}
 
 
@@ -444,6 +624,29 @@ def _text_coverage(result):
     return "\n".join(lines)
 
 
+def _text_ledger(result):
+    lines = [
+        f"Step-free ledger: {result['snapshots']} snapshot(s), "
+        f"{result['complete_snapshots']} complete, "
+        f"{result['snapshots_with_failed_feeds']} with failed feeds, "
+        f"{result['snapshots_with_lifts_feed']} with structured lifts feed",
+        f"Window: {result['first'] or 'none'} -> {result['last'] or 'none'} "
+        f"({result['interval_minutes']}-min cadence, {len(result['gaps'])} gap(s))",
+        f"Stations: {len(result['stations'])} · Conflict episodes: {result['conflict_episodes']}",
+    ]
+    for row in result["stations"][:25]:
+        flag = f" · {row['conflict_episodes']} conflict(s)" if row["conflict_episodes"] else ""
+        lifts = f" · {row['structured_lift_slots']} lift-feed" if row["structured_lift_slots"] else ""
+        lines.append(
+            f"  {row['station']}: {row['observed_hours']:.2f}h "
+            f"({row['observed_slots']} slot(s): {row['fault_or_staffing_slots']} fault/staff, "
+            f"{row['planned_works_slots']} works){lifts}{flag}"
+        )
+    lines.append("")
+    lines.append(result["caveat"])
+    return "\n".join(lines)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
@@ -463,6 +666,11 @@ def main():
     coverage_cmd.add_argument("--archive", type=Path, default=BUNDLED_ARCHIVE)
     coverage_cmd.add_argument("--json", action="store_true", help="print JSON")
 
+    ledger_cmd = commands.add_parser("ledger", help="summarise observed step-free outage slots")
+    ledger_cmd.add_argument("--station", help="optional case-insensitive filter")
+    ledger_cmd.add_argument("--archive", type=Path, default=BUNDLED_ARCHIVE)
+    ledger_cmd.add_argument("--json", action="store_true", help="print JSON")
+
     sample_cmd = commands.add_parser("sample", help="capture one live snapshot")
     sample_cmd.add_argument("--archive", type=Path, default=LIVE_ARCHIVE)
 
@@ -478,6 +686,9 @@ def main():
         elif args.command == "coverage":
             result = coverage(args.archive)
             print(json.dumps(result, indent=2) if args.json else _text_coverage(result))
+        elif args.command == "ledger":
+            result = step_free_ledger(args.archive, args.station)
+            print(json.dumps(result, indent=2) if args.json else _text_ledger(result))
         else:
             print(json.dumps(sample(args.archive), indent=2))
     except (EOFError, OSError, KeyError, TypeError, ValueError) as error:

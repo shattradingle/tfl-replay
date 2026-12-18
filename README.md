@@ -29,11 +29,14 @@ python3 tfl_replay.py conflicts
 # Coverage, gaps and failed feeds
 python3 tfl_replay.py coverage
 
-# Capture one live snapshot into archive/
+# Observed step-free outage slots per station (never extrapolated across gaps)
+python3 tfl_replay.py ledger
+
+# Capture one live snapshot into archive/ (5 disruption feeds + Disruptions/Lifts)
 python3 tfl_replay.py sample --archive archive
 ```
 
-`--json` works with `replay`, `conflicts` and `coverage`. Read commands default to the frozen fixture in `fixtures/archive-2026-12-15`; `sample` defaults to `archive/`, which the scheduled workflow appends to. Station queries match labels containing the query, so `"Liverpool Street"` includes the Underground and National Rail labels too.
+`--json` works with `replay`, `conflicts`, `coverage` and `ledger`. Read commands default to the frozen fixture in `fixtures/archive-2026-12-15`; `sample` defaults to `archive/`, which the scheduled workflow appends to. Station queries match labels containing the query, so `"Liverpool Street"` includes the Underground and National Rail labels too. Note that GitHub Actions cron can throttle 15-minute schedules to multi-hour gaps, so treat `archive/` cadence honestly via `coverage` or `ledger` rather than assuming every slot ran.
 
 ## How it works
 
@@ -57,6 +60,8 @@ Each snapshot is a gzipped JSON file:
 A row is active when `fromDate <= captured_at < toDate`. `replay` filters rows for the station, then collapses consecutive snapshots into events, starting a new event whenever the active notices, missing feeds or failed feeds change, or the archive jumps by more than 20 minutes. `requested_slot_observed` is false if the newest snapshot is more than 15 minutes older than the cutoff.
 
 `conflicts` looks at step-free notices in each snapshot, strips the leading station/headline prefix to merge duplicates, and pairs two notices attached to the same station when one says a place is unavailable and the other recommends that place. Station labels are normalised by stripping type words (`Underground`, `Rail`, `DLR`, `Overground`, `Elizabeth line`, `Station`) and a leading `London`, so `Liverpool Street Underground Station` and `London Liverpool Street Rail Station` pair while `Wimbledon` and `Wimbledon Park` stay distinct. It's a regex heuristic on notice text, so treat a hit as a lead to check against the live feed rather than travel advice; it does not query the journey planner or claim a route was broken.
+
+New `sample` runs also store TfL's structured `Disruptions/Lifts/` feed under an optional `"lifts"` key (backward-compatible with older snapshots that only carry the five disruption feeds). `ledger` reports observed unavailable-notice slots and hours per station alongside `planned_works` vs `fault_or_staffing` counts and any conflict episodes, without extrapolating across gaps or failed reads. Internal lift maintenance logs are a separate dataset (TfL discloses those via FOI).
 
 ## Explorer and development
 
