@@ -60,24 +60,25 @@ function renderCoverage() {
   const track = $("coverage");
   track.replaceChildren();
   track.style.gridTemplateColumns = `repeat(${state.data.frames.length}, minmax(0, 1fr))`;
-  state.data.frames.forEach((frame, index) => {
+  state.data.frames.forEach((frame) => {
     let status = "complete";
     if (frame.failed.length) status = "failed";
     else if (frame.missing.length) status = "missing";
     const details = [];
     if (frame.missing.length) details.push(`missing ${frame.missing.map(modeName).join(", ")}`);
     if (frame.failed.length) details.push(`failed ${frame.failed.map(modeName).join(", ")}`);
-    const cell = node("button", `cov-cell ${status}`);
-    cell.type = "button";
-    cell.tabIndex = -1;
+    const cell = node("span", `cov-cell ${status}`);
     cell.title = `${fmtLong(frame.at)} — ${details.length ? details.join("; ") : "all five feeds captured"}`;
-    cell.setAttribute("aria-label", cell.title);
-    cell.addEventListener("click", () => {
-      stopPlayback();
-      setIndex(index);
-    });
     track.append(cell);
   });
+  track.onclick = (event) => {
+    const rect = track.getBoundingClientRect();
+    if (!rect.width) return;
+    const ratio = Math.min(1, Math.max(0, (event.clientX - rect.left) / rect.width));
+    const last = state.data.frames.length - 1;
+    stopPlayback();
+    setIndex(Math.min(last, Math.floor(ratio * state.data.frames.length)));
+  };
 }
 
 function renderStations() {
@@ -302,6 +303,10 @@ async function boot() {
 
   const meta = state.data.meta;
   $("meta-line").textContent = `${meta.snapshots} snapshots · ${fmtShort(meta.first)} → ${fmtShort(meta.last)} UTC · ${meta.missing_snapshots} incomplete`;
+  $("coverage").setAttribute(
+    "aria-label",
+    `Archive snapshot coverage: ${meta.snapshots} snapshots from ${fmtLong(meta.first)} to ${fmtLong(meta.last)}; ${meta.missing_snapshots} with a missing or failed feed`,
+  );
   renderCoverage();
   renderStations();
   renderEpisodes();

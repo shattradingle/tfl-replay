@@ -36,7 +36,7 @@
           <span>18 Dec, 00:45</span>
         </div>
         <p class="hint">
-          Each mark is one snapshot; click it to jump there.
+          Each mark is one snapshot; click the strip to jump to that snapshot.
           <span class="key"><i class="swatch complete"></i>complete</span>
           <span class="key"><i class="swatch failed"></i>failed feed</span>
           <span class="key"><i class="swatch missing"></i>missing feed</span>
@@ -84,7 +84,7 @@
         <div class="state-grid">
           <div>
             <h3 id="state-heading">State at snapshot</h3>
-            <div id="feed-status" class="feed-status" aria-label="Feed capture status"></div>
+            <div id="feed-status" class="feed-status" role="group" aria-label="Feed capture status"></div>
             <div id="notices"></div>
           </div>
           <aside id="conflict-box" class="conflict-box" aria-live="polite" hidden></aside>
@@ -103,8 +103,9 @@
     <section class="notes" aria-labelledby="notes-title">
       <h2 id="notes-title">How it works</h2>
       <p>
-        A scheduled GitHub Action fetches the five TfL disruption endpoints every 15 minutes,
-        writes a gzipped snapshot, and runs the test suite. The CLI filters rows whose
+        These 198 snapshots were collected every 15 minutes from 15 Dec 23:30 to 18 Dec
+        00:45 UTC. A scheduled GitHub Action appends live captures to <code>archive/</code>,
+        runs the test suite and commits each one. The CLI filters rows whose
         <code>fromDate</code> and <code>toDate</code> cover the requested snapshot, then
         collapses runs of identical state into events.
       </p>

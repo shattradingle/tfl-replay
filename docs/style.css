@@ -2,13 +2,13 @@
   --paper: #f4f1e8;
   --card: #fffdf7;
   --ink: #1e2420;
-  --muted: #646a61;
+  --muted: #5c6259;
   --line: #d6d0c0;
   --blue: #14428c;
   --blue-soft: #dbe7f8;
   --red: #a92a25;
   --red-soft: #f7e2de;
-  --amber: #9a650d;
+  --amber: #82540a;
   --green: #1f6b4f;
   --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
   --sans: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
@@ -116,6 +116,7 @@ h3 {
   height: 30px;
   min-width: 640px;
   grid-template-columns: repeat(198, minmax(0, 1fr));
+  cursor: pointer;
 }
 
 .coverage-panel { overflow-x: auto; }
@@ -134,16 +135,12 @@ h3 {
 }
 
 .cov-cell {
-  appearance: none;
-  border: 0;
   border-radius: 1px;
-  padding: 0;
   min-width: 1px;
   height: 100%;
-  cursor: pointer;
 }
 
-.cov-cell:hover, .cov-cell:focus-visible {
+.cov-cell:hover {
   outline: 2px solid var(--ink);
   outline-offset: 1px;
   position: relative;

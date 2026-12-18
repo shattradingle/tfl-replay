@@ -67,9 +67,9 @@ python3 build_site.py
 python3 -m unittest -q
 ```
 
-`docs/data.json` is generated but committed so the page works without a build step in the browser. The scheduled workflow in `.github/workflows/sample.yml` runs at minutes 2/17/32/47, captures one snapshot into `archive/`, runs the tests and commits the snapshot. Live captures accumulate in `archive/`; the explorer and tests stay pinned to the frozen fixture, so they can't drift with the live feed.
+`docs/data.json` is generated but committed so the page works without a build step in the browser. The tests workflow (`.github/workflows/tests.yml`) runs the suite on Python 3.11–3.14 for every push and pull request, and fails if `docs/data.json` differs from a fresh build. The scheduled workflow in `.github/workflows/sample.yml` runs at minutes 2/17/32/47, captures one snapshot into `archive/`, runs the tests and commits the snapshot. Live captures accumulate in `archive/`; the explorer and tests stay pinned to the frozen fixture, so they can't drift with the live feed.
 
-The archive format handles malformed snapshots and per-feed request failures explicitly; there are regression tests for both real conflict windows plus synthetic cases for expiry, cutoff boundaries, missing/failed feeds, label variants, negated advice, cross-station isolation, corrupt files, collection failures, coverage gaps, sampling, site generation and CLI output.
+The archive loader handles malformed snapshots and per-feed request failures explicitly; there are regression tests for both real conflict windows plus synthetic cases for expiry, cutoff boundaries, missing/failed feeds, label variants, negated advice, cross-station isolation, corrupt files, collection failures, coverage gaps, sampling, site generation and CLI output.
 
 ## Data
 
