@@ -1,0 +1,425 @@
+"""Replay archived TfL disruption feeds by station and time.
+
+Reports only what the captured feeds said at or before the cutoff. Missing and
+failed feed captures are disclosed, and conflicting step-free notices are
+surfaced as evidence to review, not travel advice.
+"""
+import argparse
+import gzip
+import json
+import re
+import urllib.error
+import urllib.request
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+MODES = ("dlr", "elizabeth-line", "national-rail", "overground", "tube")
+INTERVAL = timedelta(minutes=15)
+GAP = timedelta(minutes=20)
+ATTRIBUTION = (
+    "Powered by TfL Open Data. Contains OS data © Crown copyright and "
+    "database rights 2016."
+)
+HERE = Path(__file__).resolve().parent
+BUNDLED_ARCHIVE = HERE / "fixtures" / "archive-2026-12-15"
+LIVE_ARCHIVE = HERE / "archive"
+
+STEP_RE = re.compile(r"step[\s-]?free|\blifts?\b", re.I)
+POSITIVE_RE = re.compile(r"\b(?:available|enter|entry|use|open|via)\b", re.I)
+NEGATIVE_RE = re.compile(
+    r"not available|unavailable|no step[\s-]?free access|out of service|closed",
+    re.I,
+)
+PLACE_RE = re.compile(
+    r"([A-Z][A-Za-z'’.-]*(?:\s+[A-Z][A-Za-z'’.-]*){0,3})\s+"
+    r"(?:entrance|exit|concourse|shops|ticket hall)"
+)
+STOP_PLACES = {"station", "this", "that", "main", "alternative", "the"}
+
+
+def _parse_time(value):
+    moment = datetime.fromisoformat(value)
+    if moment.utcoffset() is None:
+        raise ValueError("timestamps must include a timezone")
+    return moment
+
+
+def load_archive(root):
+    frames = []
+    for path in sorted(Path(root).glob("*.json.gz")):
+        with gzip.open(path, "rt", encoding="utf-8") as source:
+            frame = json.load(source)
+        try:
+            captured = _parse_time(frame["at"])
+            feeds = frame["feeds"]
+            errors = frame.get("errors", {})
+            if not isinstance(feeds, dict) or not isinstance(errors, dict):
+                raise TypeError("feeds and errors must be objects")
+        except (KeyError, TypeError, ValueError) as exc:
+            raise ValueError(f"{path.name}: {exc}") from exc
+        frames.append({"path": path, "captured": captured, "frame": frame})
+    frames.sort(key=lambda item: item["captured"])
+    return frames
+
+
+def _state(frame, station):
+    captured = frame["_captured"]
+    notices = set()
+    for mode, feed in frame["feeds"].items():
+        for row in feed.get("rows", []):
+            if station and station not in str(row.get("commonName", "")).casefold():
+                continue
+            start = _parse_time(row["fromDate"])
+            end = _parse_time(row["toDate"])
+            if start <= captured < end:
+                text = " ".join(str(row["description"]).split())
+                notices.add((mode, str(row["commonName"]), text))
+    unavailable = sorted(set(MODES) - set(frame["feeds"]))
+    failed = sorted(frame.get("errors", {}))
+    return {"notices": [list(item) for item in sorted(notices)],
+            "unavailable_feeds": unavailable, "failed_feeds": failed}
+
+
+def replay(root, station, cutoff):
+    query = station.strip()
+    if not query:
+        raise ValueError("provide a non-empty station fragment")
+    needle = query.casefold()
+    events = []
+    latest = None
+    previous = None
+    for item in load_archive(root):
+        captured = item["captured"]
+        if captured > cutoff:
+            continue
+        frame = dict(item["frame"], _captured=captured)
+        state = _state(frame, needle)
+        gap = previous is not None and captured - previous > GAP
+        if not events or gap or state != events[-1]["state"]:
+            events.append({
+                "first_observed": captured.isoformat(),
+                "first_source": item["path"].name,
+                "last_observed": captured.isoformat(),
+                "last_source": item["path"].name,
+                "samples": 0,
+                "gap_before": bool(gap),
+                "state": state,
+            })
+        event = events[-1]
+        event["last_observed"] = captured.isoformat()
+        event["last_source"] = item["path"].name
+        event["samples"] += 1
+        latest = captured
+        previous = captured
+    observed = latest is not None and cutoff - latest <= INTERVAL
+    return {
+        "station_query": query,
+        "cutoff": cutoff.isoformat(),
+        "requested_slot_observed": observed,
+        "latest_observation": latest.isoformat() if latest else None,
+        "events": events,
+        "attribution": ATTRIBUTION,
+    }
+
+
+def _sentences(text):
+    return [part.strip() for part in re.split(r"(?<=[.!?])\s+", text) if part.strip()]
+
+
+def _blocked_places(text):
+    places = set()
+    for match in re.finditer(r"(?:not available|unavailable|closed|out of service)[^.]*",
+                             text, re.I):
+        clause = match.group(0)
+        for route in re.finditer(r"\b(?:via|to/from|at)\s+(?:the\s+)?([^.;]+)",
+                                 clause, re.I):
+            tail = re.split(r"\b(?:due to|because|until|for)\b", route.group(1),
+                            flags=re.I)[0]
+            for part in re.split(r"\s+(?:and|or)\s+|/", tail):
+                found = PLACE_RE.search(part.strip())
+                if found:
+                    name = found.group(1).strip()
+                    if name.casefold() not in STOP_PLACES and len(name) > 2:
+                        places.add(name)
+    return places
+
+
+def _endorses(text, place):
+    for sentence in _sentences(text):
+        if not re.search(re.escape(place), sentence, re.I):
+            continue
+        if POSITIVE_RE.search(sentence) and not NEGATIVE_RE.search(sentence):
+            return True
+    return False
+
+
+def _pair_conflict(first, second):
+    places = set()
+    if STEP_RE.search(first) and STEP_RE.search(second):
+        for blocked, endorsed in ((first, second), (second, first)):
+            for place in _blocked_places(blocked):
+                if _endorses(endorsed, place):
+                    places.add(place)
+    return places
+
+
+def _canonical(text):
+    body = re.sub(r"^[^:.]{1,90}:\s*", "", text).strip()
+    body = re.sub(r"\bworks\b", "work", body, flags=re.I)
+    return re.sub(r"\W+", " ", body.lower()).strip()
+
+
+def _frame_notices(item, station):
+    frame = item["frame"]
+    captured = item["captured"]
+    needle = station.casefold() if station else None
+    groups = {}
+    for feed in frame["feeds"].values():
+        for row in feed.get("rows", []):
+            common = str(row.get("commonName", ""))
+            text = " ".join(str(row.get("description", "")).split())
+            if not text or not STEP_RE.search(text):
+                continue
+            if needle and needle not in common.casefold() and needle not in text.casefold():
+                continue
+            try:
+                active = (_parse_time(row["fromDate"]) <= captured
+                          < _parse_time(row["toDate"]))
+            except (KeyError, TypeError, ValueError):
+                continue
+            if not active:
+                continue
+            key = _canonical(text)
+            entry = groups.setdefault(key, {"texts": set(), "names": set()})
+            entry["texts"].add(text)
+            entry["names"].add(common)
+    return {key: (sorted(entry["texts"])[0], entry["names"])
+            for key, entry in groups.items()}
+
+
+def find_conflicts(root, station=None):
+    query = station.strip() if station else None
+    episodes = []
+    active = {}
+    previous = None
+    for item in load_archive(root):
+        captured = item["captured"]
+        if previous is not None and captured - previous > GAP:
+            episodes.extend(active.values())
+            active = {}
+        texts = _frame_notices(item, query)
+        names = sorted(texts)
+        incomplete = bool(set(MODES) - set(item["frame"]["feeds"])) or bool(
+            item["frame"].get("errors")
+        )
+        current = {}
+        for index, first in enumerate(names):
+            for second in names[index + 1:]:
+                places = _pair_conflict(texts[first][0], texts[second][0])
+                if not places:
+                    continue
+                pair = (first, second)
+                episode = active.get(pair)
+                if episode is None:
+                    episode = {
+                        "first_observed": captured.isoformat(),
+                        "last_observed": captured.isoformat(),
+                        "first_source": item["path"].name,
+                        "last_source": item["path"].name,
+                        "samples": 0,
+                        "incomplete_samples": 0,
+                        "places": [],
+                        "notices": [texts[first][0], texts[second][0]],
+                        "stations": sorted(texts[first][1] | texts[second][1]),
+                    }
+                episode["last_observed"] = captured.isoformat()
+                episode["last_source"] = item["path"].name
+                episode["samples"] += 1
+                episode["incomplete_samples"] += int(incomplete)
+                episode["places"] = sorted(set(episode["places"]) | places)
+                episode["stations"] = sorted(
+                    set(episode["stations"]) | texts[first][1] | texts[second][1]
+                )
+                current[pair] = episode
+        for pair, episode in active.items():
+            if pair not in current:
+                episodes.append(episode)
+        active = current
+        previous = captured
+    episodes.extend(active.values())
+    episodes.sort(key=lambda row: (row["first_observed"], row["notices"]))
+    return {"station_query": query, "episodes": episodes,
+            "attribution": ATTRIBUTION}
+
+
+def coverage(root):
+    frames = load_archive(root)
+    gaps = []
+    for before, after in zip(frames, frames[1:]):
+        delta = after["captured"] - before["captured"]
+        if delta > GAP:
+            gaps.append({
+                "after": before["captured"].isoformat(),
+                "before": after["captured"].isoformat(),
+                "missing_slots": max(1, round(delta.total_seconds() / 900) - 1),
+            })
+    return {
+        "snapshots": len(frames),
+        "first": frames[0]["captured"].isoformat() if frames else None,
+        "last": frames[-1]["captured"].isoformat() if frames else None,
+        "interval_minutes": 15,
+        "missing": gaps,
+        "snapshots_with_missing_feeds": sum(
+            1 for item in frames if set(MODES) - set(item["frame"]["feeds"])
+        ),
+        "snapshots_with_failed_feeds": sum(
+            1 for item in frames if item["frame"].get("errors")
+        ),
+        "attribution": ATTRIBUTION,
+    }
+
+
+def collect():
+    feeds, errors = {}, {}
+    for mode in MODES:
+        url = f"https://api.tfl.gov.uk/StopPoint/Mode/{mode}/Disruption"
+        try:
+            request = urllib.request.Request(url, headers={"User-Agent": "tfl-replay/1.0"})
+            with urllib.request.urlopen(request, timeout=10) as response:
+                rows = json.load(response)
+                if not isinstance(rows, list) or any(not isinstance(row, dict) for row in rows):
+                    raise ValueError("unexpected feed shape")
+                feeds[mode] = {"date": response.headers.get("Date"), "rows": rows}
+        except (urllib.error.URLError, TimeoutError, OSError, ValueError,
+                json.JSONDecodeError) as exc:
+            errors[mode] = type(exc).__name__
+    return feeds, errors
+
+
+def sample(root, now=None):
+    stem = now or datetime.now(timezone.utc)
+    root = Path(root)
+    root.mkdir(parents=True, exist_ok=True)
+    feeds, errors = collect()
+    frame = {"at": stem.isoformat(), "feeds": feeds, "errors": errors}
+    path = root / f"sample-{stem.strftime('%Y%m%dT%H%M%SZ')}.json.gz"
+    temporary = path.with_suffix(path.suffix + ".tmp")
+    temporary.write_bytes(gzip.compress(json.dumps(frame).encode()))
+    temporary.replace(path)
+    return {"saved": str(path), "captured": frame["at"],
+            "feeds": sorted(feeds), "unavailable_feeds": sorted(set(MODES) - set(feeds)),
+            "errors": errors, "attribution": ATTRIBUTION}
+
+
+def _text_replay(result):
+    lines = [
+        f"Station query: {result['station_query']}",
+        f"Cutoff: {result['cutoff']}",
+        f"Observation within 15 minutes of cutoff: "
+        f"{'yes' if result['requested_slot_observed'] else 'no'}",
+        f"Latest observation used: {result['latest_observation'] or 'none'}",
+    ]
+    for event in result["events"]:
+        gap = " (gap before)" if event["gap_before"] else ""
+        lines.append("")
+        lines.append(
+            f"[{event['first_observed']} -> {event['last_observed']}]{gap} "
+            f"{event['samples']} sample(s), "
+            f"{event['first_source']} -> {event['last_source']}"
+        )
+        for mode, common, text in event["state"]["notices"]:
+            lines.append(f"  - [{mode}] {common}: {text}")
+        if event["state"]["unavailable_feeds"]:
+            lines.append("  ! unavailable feeds: "
+                         + ", ".join(event["state"]["unavailable_feeds"]))
+        if event["state"]["failed_feeds"]:
+            lines.append("  ! failed feeds: "
+                         + ", ".join(event["state"]["failed_feeds"]))
+    if not result["events"]:
+        lines.append("")
+        lines.append("No notices matched at or before the cutoff.")
+    return "\n".join(lines)
+
+
+def _text_conflicts(result):
+    lines = [f"Station query: {result['station_query'] or 'all'}"]
+    if not result["episodes"]:
+        lines.append("No conflicting step-free notices flagged.")
+    for episode in result["episodes"]:
+        places = ", ".join(episode["places"])
+        lines.append("")
+        lines.append(
+            f"{episode['first_observed']} -> {episode['last_observed']} "
+            f"({episode['samples']} sample(s), {episode['first_source']} -> "
+            f"{episode['last_source']}) places: {places}"
+        )
+        if episode["incomplete_samples"]:
+            lines.append(
+                f"  ! {episode['incomplete_samples']} sample(s) had missing or failed feeds"
+            )
+        lines.append(f"  stations/labels: {', '.join(episode['stations'])}")
+        for notice in episode["notices"]:
+            lines.append(f"  - {notice}")
+    lines.append("")
+    lines.append("Conflicts are review leads from the captured feeds, not travel advice.")
+    return "\n".join(lines)
+
+
+def _text_coverage(result):
+    lines = [
+        f"{result['snapshots']} snapshot(s), {result['interval_minutes']}-minute cadence",
+        f"First: {result['first'] or 'none'}",
+        f"Last: {result['last'] or 'none'}",
+        f"Snapshots with missing feeds: {result['snapshots_with_missing_feeds']}",
+        f"Snapshots with failed feeds: {result['snapshots_with_failed_feeds']}",
+    ]
+    for gap in result["missing"]:
+        lines.append(
+            f"Gap: {gap['after']} -> {gap['before']} "
+            f"({gap['missing_slots']} missing slot(s))"
+        )
+    return "\n".join(lines)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    commands = parser.add_subparsers(dest="command", required=True)
+
+    replay_cmd = commands.add_parser("replay", help="notices visible at a cutoff time")
+    replay_cmd.add_argument("station", help="case-insensitive station name fragment")
+    replay_cmd.add_argument("--at", help="ISO timestamp with timezone, defaults to now")
+    replay_cmd.add_argument("--archive", type=Path, default=BUNDLED_ARCHIVE)
+    replay_cmd.add_argument("--json", action="store_true", help="print JSON")
+
+    conflicts_cmd = commands.add_parser("conflicts", help="flag conflicting step-free notices")
+    conflicts_cmd.add_argument("--station", help="optional case-insensitive filter")
+    conflicts_cmd.add_argument("--archive", type=Path, default=BUNDLED_ARCHIVE)
+    conflicts_cmd.add_argument("--json", action="store_true", help="print JSON")
+
+    coverage_cmd = commands.add_parser("coverage", help="report archive coverage and gaps")
+    coverage_cmd.add_argument("--archive", type=Path, default=BUNDLED_ARCHIVE)
+    coverage_cmd.add_argument("--json", action="store_true", help="print JSON")
+
+    sample_cmd = commands.add_parser("sample", help="capture one live snapshot")
+    sample_cmd.add_argument("--archive", type=Path, default=LIVE_ARCHIVE)
+
+    args = parser.parse_args()
+    try:
+        if args.command == "replay":
+            cutoff = _parse_time(args.at) if args.at else datetime.now(timezone.utc)
+            result = replay(args.archive, args.station, cutoff)
+            print(json.dumps(result, indent=2) if args.json else _text_replay(result))
+        elif args.command == "conflicts":
+            result = find_conflicts(args.archive, args.station)
+            print(json.dumps(result, indent=2) if args.json else _text_conflicts(result))
+        elif args.command == "coverage":
+            result = coverage(args.archive)
+            print(json.dumps(result, indent=2) if args.json else _text_coverage(result))
+        else:
+            print(json.dumps(sample(args.archive), indent=2))
+    except (OSError, KeyError, TypeError, ValueError) as error:
+        parser.exit(1, f"{parser.prog}: {error}\n")
+
+
+if __name__ == "__main__":
+    main()

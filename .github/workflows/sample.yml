@@ -1,0 +1,41 @@
+name: sample-tfl-feeds
+
+on:
+  schedule:
+    - cron: "2,17,32,47 * * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: sample-tfl-feeds
+  cancel-in-progress: false
+
+jobs:
+  sample:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Capture snapshot
+        run: python tfl_replay.py sample --archive archive
+
+      - name: Run tests
+        run: python -m unittest -v test_tfl_replay
+
+      - name: Commit snapshot
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add archive
+          if git diff --cached --quiet; then
+            echo "No new snapshot"
+          else
+            git commit -m "Add TfL snapshot $(date -u +%Y-%m-%dT%H:%MZ)"
+            git push
+          fi
