@@ -254,6 +254,14 @@ class SyntheticTests(unittest.TestCase):
         write_frame(self.root, BASE, {"tube": [works, fault]})
         self.assertEqual(replay_tool.find_conflicts(self.root)["episodes"], [])
 
+    def test_partial_station_name_is_not_same_station(self):
+        self.assertTrue(replay_tool._same_station(
+            {"London Bridge Rail Station"}, {"London Bridge Underground Station"}
+        ))
+        self.assertFalse(replay_tool._same_station(
+            {"Bank Underground Station"}, {"Embankment Underground Station"}
+        ))
+
     def test_station_label_variants_with_apostrophe_pair(self):
         start = BASE - timedelta(hours=1)
         end = BASE + timedelta(hours=1)

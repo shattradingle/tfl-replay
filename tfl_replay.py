@@ -210,10 +210,10 @@ def _station_base(name):
 
 
 def _same_station(first_names, second_names):
-    first_bases = {_station_base(name) for name in first_names} - {""}
-    second_bases = {_station_base(name) for name in second_names} - {""}
+    first_bases = [_station_base(name).split() for name in first_names]
+    second_bases = [_station_base(name).split() for name in second_names]
     return any(
-        one == two or one in two or two in one
+        one and two and (set(one) <= set(two) or set(two) <= set(one))
         for one in first_bases
         for two in second_bases
     )
