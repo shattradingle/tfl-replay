@@ -4,13 +4,15 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from datetime import datetime, timedelta, timezone
+import urllib.error
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from unittest import mock
 
 import tfl_replay as replay_tool
 
 ARCHIVE = replay_tool.BUNDLED_ARCHIVE
-BASE = datetime(2026, 12, 15, 23, 30, tzinfo=timezone.utc)
+BASE = datetime(2026, 12, 15, 23, 30, tzinfo=UTC)
 ALL_MODES = set(replay_tool.MODES)
 
 
@@ -36,7 +38,7 @@ def notice(description, start, end, common="Test Station"):
 class RealArchiveTests(unittest.TestCase):
     def test_known_london_bridge_notice(self):
         result = replay_tool.replay(
-            ARCHIVE, "London Bridge", datetime(2026, 12, 15, 23, 31, tzinfo=timezone.utc)
+            ARCHIVE, "London Bridge", datetime(2026, 12, 15, 23, 31, tzinfo=UTC)
         )
         self.assertTrue(result["requested_slot_observed"])
         self.assertEqual(len(result["events"]), 1)
@@ -51,12 +53,12 @@ class RealArchiveTests(unittest.TestCase):
 
     def test_cutoff_excludes_later_captures(self):
         before = replay_tool.replay(
-            ARCHIVE, "London Bridge", datetime(2026, 12, 15, 23, 30, tzinfo=timezone.utc)
+            ARCHIVE, "London Bridge", datetime(2026, 12, 15, 23, 30, tzinfo=UTC)
         )
         self.assertEqual(before["events"], [])
         self.assertFalse(before["requested_slot_observed"])
 
-        cutoff = datetime(2026, 12, 16, 12, 0, tzinfo=timezone.utc)
+        cutoff = datetime(2026, 12, 16, 12, 0, tzinfo=UTC)
         result = replay_tool.replay(ARCHIVE, "Liverpool Street", cutoff)
         self.assertTrue(result["requested_slot_observed"])
         self.assertTrue(result["events"])
@@ -66,17 +68,17 @@ class RealArchiveTests(unittest.TestCase):
 
     def test_stale_cutoff_is_flagged(self):
         result = replay_tool.replay(
-            ARCHIVE, "London Bridge", datetime(2027, 1, 1, tzinfo=timezone.utc)
+            ARCHIVE, "London Bridge", datetime(2027, 1, 1, tzinfo=UTC)
         )
         self.assertFalse(result["requested_slot_observed"])
         self.assertTrue(result["events"])
         self.assertLess(
             datetime.fromisoformat(result["latest_observation"]),
-            datetime(2027, 1, 1, tzinfo=timezone.utc),
+            datetime(2027, 1, 1, tzinfo=UTC),
         )
 
     def test_missing_and_failed_feeds_are_disclosed(self):
-        cutoff = datetime(2026, 12, 16, 9, 16, tzinfo=timezone.utc)
+        cutoff = datetime(2026, 12, 16, 9, 16, tzinfo=UTC)
         result = replay_tool.replay(ARCHIVE, "Liverpool Street", cutoff)
         last = result["events"][-1]
         self.assertEqual(last["first_source"], "039.json.gz")
@@ -211,6 +213,7 @@ class SyntheticTests(unittest.TestCase):
             "Alpha Station: For step free access enter via the Alpha entrance.",
             start,
             end,
+            common="Alpha Station",
         )
         fault_a = notice(
             "Alpha: No step free access - Step free access is not available via the "
@@ -231,6 +234,172 @@ class SyntheticTests(unittest.TestCase):
         self.assertEqual(len(result["episodes"]), 1)
         self.assertEqual(result["episodes"][0]["samples"], 1)
         self.assertIn("Beta", result["episodes"][0]["stations"])
+
+    def test_different_stations_are_not_paired(self):
+        start = BASE - timedelta(hours=1)
+        end = BASE + timedelta(hours=1)
+        works = notice(
+            "Alpha Station: For step free access enter via the Alpha entrance.",
+            start,
+            end,
+            common="Alpha Station",
+        )
+        fault = notice(
+            "Beta Station: Step free access is not available via the Alpha entrance "
+            "due to a faulty lift.",
+            start,
+            end,
+            common="Beta Station",
+        )
+        write_frame(self.root, BASE, {"tube": [works, fault]})
+        self.assertEqual(replay_tool.find_conflicts(self.root)["episodes"], [])
+
+    def test_station_label_variants_with_apostrophe_pair(self):
+        start = BASE - timedelta(hours=1)
+        end = BASE + timedelta(hours=1)
+        works = notice(
+            "For step free access enter via the Alpha entrance.",
+            start,
+            end,
+            common="King's Cross Station",
+        )
+        fault = notice(
+            "Step free access is not available via the Alpha entrance due to a faulty lift.",
+            start,
+            end,
+            common="Kings Cross",
+        )
+        write_frame(self.root, BASE, {"tube": [works, fault]})
+        self.assertEqual(len(replay_tool.find_conflicts(self.root)["episodes"]), 1)
+
+    def test_negated_advice_is_not_an_endorsement(self):
+        start = BASE - timedelta(hours=1)
+        end = BASE + timedelta(hours=1)
+        works = notice(
+            "Alpha Station: For step free access, do not use the Alpha entrance.",
+            start,
+            end,
+            common="Alpha Station",
+        )
+        fault = notice(
+            "Alpha Station: Step free access is not available via the Alpha entrance "
+            "due to a faulty lift.",
+            start,
+            end,
+            common="Alpha Station",
+        )
+        write_frame(self.root, BASE, {"tube": [works, fault]})
+        self.assertEqual(replay_tool.find_conflicts(self.root)["episodes"], [])
+
+    def test_blocked_place_without_phrase_not_available(self):
+        start = BASE - timedelta(hours=1)
+        end = BASE + timedelta(hours=1)
+        blocked = notice(
+            "Alpha Station: No step-free access at the Alpha entrance due to a faulty lift.",
+            start,
+            end,
+        )
+        available = notice(
+            "Alpha Station: Alternative lift is available at the Alpha entrance.",
+            start,
+            end,
+        )
+        write_frame(self.root, BASE, {"tube": [blocked, available]})
+        result = replay_tool.find_conflicts(self.root)
+        self.assertEqual(len(result["episodes"]), 1)
+        self.assertEqual(result["episodes"][0]["places"], ["Alpha"])
+
+    def test_station_filter_matches_common_name_only(self):
+        row = notice(
+            "Other Station: Step-free access is available towards Alpha Street.",
+            BASE - timedelta(hours=1),
+            BASE + timedelta(hours=1),
+            common="Other Station",
+        )
+        write_frame(self.root, BASE, {"tube": [row]})
+        result = replay_tool.replay(self.root, "Alpha", BASE)
+        self.assertEqual(result["events"][0]["state"]["notices"], [])
+        self.assertEqual(replay_tool.find_conflicts(self.root, "Alpha")["episodes"], [])
+
+    def test_exact_staleness_boundary(self):
+        write_frame(self.root, BASE, {"tube": []})
+        boundary = replay_tool.replay(
+            self.root, "Test", BASE + timedelta(minutes=15)
+        )
+        self.assertTrue(boundary["requested_slot_observed"])
+        stale = replay_tool.replay(
+            self.root, "Test", BASE + timedelta(minutes=15, seconds=1)
+        )
+        self.assertFalse(stale["requested_slot_observed"])
+
+    def test_naive_times_are_rejected(self):
+        naive = datetime(2026, 12, 15, 23, 30)
+        with self.assertRaisesRegex(ValueError, "timezone"):
+            replay_tool.replay(self.root, "Test", naive)
+        with self.assertRaisesRegex(ValueError, "timezone"):
+            replay_tool.sample(self.root, naive)
+
+    def test_corrupt_archive_reports_filename(self):
+        (self.root / "broken.json.gz").write_bytes(b"not a gzip stream")
+        with self.assertRaises(ValueError) as caught:
+            replay_tool.load_archive(self.root)
+        self.assertIn("broken.json.gz", str(caught.exception))
+
+    def test_malformed_frame_reports_filename(self):
+        path = self.root / "missing-at.json.gz"
+        path.write_bytes(gzip.compress(json.dumps({"feeds": {}}).encode()))
+        with self.assertRaises(ValueError) as caught:
+            replay_tool.load_archive(self.root)
+        self.assertIn("missing-at.json.gz", str(caught.exception))
+
+    def test_bad_feed_shape_reports_filename(self):
+        path = self.root / "bad-feed.json.gz"
+        frame = {"at": BASE.isoformat(), "feeds": {"tube": []}, "errors": {}}
+        path.write_bytes(gzip.compress(json.dumps(frame).encode()))
+        with self.assertRaises(ValueError) as caught:
+            replay_tool.load_archive(self.root)
+        self.assertIn("bad-feed.json.gz", str(caught.exception))
+
+    def test_row_with_missing_dates_is_ignored(self):
+        row = {
+            "commonName": "Test Station",
+            "description": "For step free access enter via the Alpha entrance.",
+        }
+        write_frame(self.root, BASE, {"tube": [row]})
+        result = replay_tool.replay(self.root, "Test", BASE)
+        self.assertEqual(result["events"][0]["state"]["notices"], [])
+        self.assertEqual(replay_tool.find_conflicts(self.root)["episodes"], [])
+
+    def test_collect_records_failures_and_bad_shape(self):
+        class FakeResponse:
+            def __init__(self, payload):
+                self.data = json.dumps(payload).encode()
+                self.headers = {"Date": "test-date"}
+
+            def read(self):
+                return self.data
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+        def fake_urlopen(request, timeout):
+            assert timeout == 10
+            if request.full_url.endswith("/dlr/Disruption"):
+                raise urllib.error.URLError("offline")
+            if request.full_url.endswith("/elizabeth-line/Disruption"):
+                return FakeResponse({"unexpected": "shape"})
+            return FakeResponse([{"description": "ok"}])
+
+        with mock.patch("urllib.request.urlopen", side_effect=fake_urlopen):
+            feeds, errors = replay_tool.collect()
+        self.assertEqual(errors, {"dlr": "URLError", "elizabeth-line": "ValueError"})
+        self.assertEqual(sorted(feeds), ["national-rail", "overground", "tube"])
+        for feed in feeds.values():
+            self.assertEqual(feed["date"], "test-date")
+            self.assertEqual(feed["rows"], [{"description": "ok"}])
 
     def test_coverage_reports_missing_slots(self):
         write_frame(self.root, BASE, {"tube": []})

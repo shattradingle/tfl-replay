@@ -6,7 +6,7 @@ Includes 198 bundled snapshots (15-minute cadence, 23:30 UTC 15 Dec to 00:45 UTC
 
 ## Quickstart
 
-Python 3.9+, no dependencies.
+Python 3.11+, no dependencies.
 
 ```bash
 # What did the feeds say about Liverpool Street at 23:10 UTC on 16 Dec?
@@ -58,7 +58,7 @@ Each snapshot is one gzipped JSON file:
 }
 ```
 
-A notice is active when `fromDate <= captured_at < toDate`. `replay` collapses consecutive snapshots into events, splitting on a change in notices/missing/failed feeds or a gap over 20 minutes. `requested_slot_observed` is true only when the latest capture is within 15 minutes of the cutoff. `conflicts` normalises descriptions into a canonical body before pairing, merges duplicate incidents across station labels, and looks for one notice recommending a place that another says is unavailable.
+A notice is active when `fromDate <= captured_at < toDate`. `replay` collapses consecutive snapshots into events, splitting on a change in notices/missing/failed feeds or a gap over 20 minutes. `requested_slot_observed` is true only when the latest capture is within 15 minutes of the cutoff. Station queries match `commonName`, not the body of a notice. `conflicts` normalises descriptions into a canonical body before pairing, merges duplicate incidents across station labels, only pairs notices attached to the same station, and looks for one notice recommending a place that another says is unavailable.
 
 ## Automation
 
@@ -70,7 +70,7 @@ A notice is active when `fromDate <= captured_at < toDate`. `replay` collapses c
 python3 -m unittest -v test_tfl_replay
 ```
 
-18 tests: real-archive regression checks on both conflict episodes, cutoff boundaries, stale cutoffs, missing/failed feeds, plus synthetic tests for event splitting, expiry, conflict detection, duplicate merging, coverage gaps, sampling and CLI behaviour.
+30 tests: real-archive regression checks on both conflict episodes, cutoff boundaries, stale cutoffs, missing/failed feeds, plus synthetic tests for event splitting, expiry, conflict detection, duplicate merging, cross-station isolation, station-label variants, negated advice, station filtering, corrupt snapshots and malformed rows, feed collection failures, coverage gaps, sampling and CLI behaviour.
 
 ## Data attribution
 

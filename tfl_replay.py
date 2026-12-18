@@ -6,11 +6,12 @@ surfaced as evidence to review, not travel advice.
 """
 import argparse
 import gzip
+import http.client
 import json
 import re
 import urllib.error
 import urllib.request
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 MODES = ("dlr", "elizabeth-line", "national-rail", "overground", "tube")
@@ -27,7 +28,12 @@ LIVE_ARCHIVE = HERE / "archive"
 STEP_RE = re.compile(r"step[\s-]?free|\blifts?\b", re.I)
 POSITIVE_RE = re.compile(r"\b(?:available|enter|entry|use|open|via)\b", re.I)
 NEGATIVE_RE = re.compile(
-    r"not available|unavailable|no step[\s-]?free access|out of service|closed",
+    r"not available|unavailable|no step[\s-]?free access|out of service|closed|"
+    r"cannot|can't|can not|unable|do not use|don't use|avoid|not open|no access",
+    re.I,
+)
+BLOCK_START_RE = re.compile(
+    r"(?:not available|unavailable|closed|out of service|no step[\s-]?free access)[^.]*",
     re.I,
 )
 PLACE_RE = re.compile(
@@ -47,36 +53,53 @@ def _parse_time(value):
 def load_archive(root):
     frames = []
     for path in sorted(Path(root).glob("*.json.gz")):
-        with gzip.open(path, "rt", encoding="utf-8") as source:
-            frame = json.load(source)
         try:
+            with gzip.open(path, "rt", encoding="utf-8") as source:
+                frame = json.load(source)
             captured = _parse_time(frame["at"])
             feeds = frame["feeds"]
             errors = frame.get("errors", {})
             if not isinstance(feeds, dict) or not isinstance(errors, dict):
                 raise TypeError("feeds and errors must be objects")
-        except (KeyError, TypeError, ValueError) as exc:
+            for mode, feed in feeds.items():
+                rows = feed.get("rows", []) if isinstance(feed, dict) else None
+                if not isinstance(rows, list) or any(
+                    not isinstance(row, dict) for row in rows
+                ):
+                    raise TypeError(f"feed {mode!r} must hold a rows list of objects")
+        except (EOFError, KeyError, OSError, TypeError, ValueError) as exc:
             raise ValueError(f"{path.name}: {exc}") from exc
         frames.append({"path": path, "captured": captured, "frame": frame})
-    frames.sort(key=lambda item: item["captured"])
+    frames.sort(key=lambda item: (item["captured"], item["path"].name))
     return frames
 
 
-def _state(frame, station):
-    captured = frame["_captured"]
-    notices = set()
-    for mode, feed in frame["feeds"].items():
+def _active_rows(item, needle):
+    captured = item["captured"]
+    for mode, feed in item["frame"]["feeds"].items():
         for row in feed.get("rows", []):
-            if station and station not in str(row.get("commonName", "")).casefold():
+            common = str(row.get("commonName", ""))
+            if needle and needle not in common.casefold():
                 continue
-            start = _parse_time(row["fromDate"])
-            end = _parse_time(row["toDate"])
-            if start <= captured < end:
-                text = " ".join(str(row["description"]).split())
-                notices.add((mode, str(row["commonName"]), text))
+            text = " ".join(str(row.get("description", "")).split())
+            if not text:
+                continue
+            try:
+                active = _parse_time(row["fromDate"]) <= captured < _parse_time(
+                    row["toDate"]
+                )
+            except (KeyError, TypeError, ValueError):
+                continue
+            if active:
+                yield mode, common, text
+
+
+def _state(item, needle):
+    notices = sorted(_active_rows(item, needle))
+    frame = item["frame"]
     unavailable = sorted(set(MODES) - set(frame["feeds"]))
     failed = sorted(frame.get("errors", {}))
-    return {"notices": [list(item) for item in sorted(notices)],
+    return {"notices": [list(row) for row in notices],
             "unavailable_feeds": unavailable, "failed_feeds": failed}
 
 
@@ -84,6 +107,8 @@ def replay(root, station, cutoff):
     query = station.strip()
     if not query:
         raise ValueError("provide a non-empty station fragment")
+    if cutoff.utcoffset() is None:
+        raise ValueError("cutoff must include a timezone")
     needle = query.casefold()
     events = []
     latest = None
@@ -92,8 +117,7 @@ def replay(root, station, cutoff):
         captured = item["captured"]
         if captured > cutoff:
             continue
-        frame = dict(item["frame"], _captured=captured)
-        state = _state(frame, needle)
+        state = _state(item, needle)
         gap = previous is not None and captured - previous > GAP
         if not events or gap or state != events[-1]["state"]:
             events.append({
@@ -126,21 +150,28 @@ def _sentences(text):
     return [part.strip() for part in re.split(r"(?<=[.!?])\s+", text) if part.strip()]
 
 
+def _place_name(part):
+    found = PLACE_RE.search(part.strip())
+    if not found:
+        return None
+    name = found.group(1).strip()
+    if len(name) <= 2 or name.casefold() in STOP_PLACES:
+        return None
+    return name
+
+
 def _blocked_places(text):
     places = set()
-    for match in re.finditer(r"(?:not available|unavailable|closed|out of service)[^.]*",
-                             text, re.I):
+    for match in BLOCK_START_RE.finditer(text):
         clause = match.group(0)
         for route in re.finditer(r"\b(?:via|to/from|at)\s+(?:the\s+)?([^.;]+)",
                                  clause, re.I):
             tail = re.split(r"\b(?:due to|because|until|for)\b", route.group(1),
                             flags=re.I)[0]
             for part in re.split(r"\s+(?:and|or)\s+|/", tail):
-                found = PLACE_RE.search(part.strip())
-                if found:
-                    name = found.group(1).strip()
-                    if name.casefold() not in STOP_PLACES and len(name) > 2:
-                        places.add(name)
+                name = _place_name(part)
+                if name:
+                    places.add(name)
     return places
 
 
@@ -169,30 +200,35 @@ def _canonical(text):
     return re.sub(r"\W+", " ", body.lower()).strip()
 
 
+def _station_base(name):
+    base = name.casefold().replace("'", "").replace("’", "")
+    base = re.sub(r"[^a-z0-9 ]+", " ", base)
+    base = re.sub(
+        r"\b(?:underground|rail|dlr|overground|elizabeth line|station)\b", " ", base
+    )
+    return " ".join(base.split())
+
+
+def _same_station(first_names, second_names):
+    first_bases = {_station_base(name) for name in first_names} - {""}
+    second_bases = {_station_base(name) for name in second_names} - {""}
+    return any(
+        one == two or one in two or two in one
+        for one in first_bases
+        for two in second_bases
+    )
+
+
 def _frame_notices(item, station):
-    frame = item["frame"]
-    captured = item["captured"]
     needle = station.casefold() if station else None
     groups = {}
-    for feed in frame["feeds"].values():
-        for row in feed.get("rows", []):
-            common = str(row.get("commonName", ""))
-            text = " ".join(str(row.get("description", "")).split())
-            if not text or not STEP_RE.search(text):
-                continue
-            if needle and needle not in common.casefold() and needle not in text.casefold():
-                continue
-            try:
-                active = (_parse_time(row["fromDate"]) <= captured
-                          < _parse_time(row["toDate"]))
-            except (KeyError, TypeError, ValueError):
-                continue
-            if not active:
-                continue
-            key = _canonical(text)
-            entry = groups.setdefault(key, {"texts": set(), "names": set()})
-            entry["texts"].add(text)
-            entry["names"].add(common)
+    for _mode, common, text in _active_rows(item, needle):
+        if not STEP_RE.search(text):
+            continue
+        key = _canonical(text)
+        entry = groups.setdefault(key, {"texts": set(), "names": set()})
+        entry["texts"].add(text)
+        entry["names"].add(common)
     return {key: (sorted(entry["texts"])[0], entry["names"])
             for key, entry in groups.items()}
 
@@ -215,6 +251,8 @@ def find_conflicts(root, station=None):
         current = {}
         for index, first in enumerate(names):
             for second in names[index + 1:]:
+                if not _same_station(texts[first][1], texts[second][1]):
+                    continue
                 places = _pair_conflict(texts[first][0], texts[second][0])
                 if not places:
                     continue
@@ -255,13 +293,15 @@ def find_conflicts(root, station=None):
 def coverage(root):
     frames = load_archive(root)
     gaps = []
-    for before, after in zip(frames, frames[1:]):
+    for before, after in zip(frames, frames[1:], strict=False):
         delta = after["captured"] - before["captured"]
         if delta > GAP:
             gaps.append({
                 "after": before["captured"].isoformat(),
                 "before": after["captured"].isoformat(),
-                "missing_slots": max(1, round(delta.total_seconds() / 900) - 1),
+                "missing_slots": max(
+                    1, round(delta.total_seconds() / INTERVAL.total_seconds()) - 1
+                ),
             })
     return {
         "snapshots": len(frames),
@@ -284,27 +324,39 @@ def collect():
     for mode in MODES:
         url = f"https://api.tfl.gov.uk/StopPoint/Mode/{mode}/Disruption"
         try:
-            request = urllib.request.Request(url, headers={"User-Agent": "tfl-replay/1.0"})
+            request = urllib.request.Request(
+                url, headers={"User-Agent": "tfl-replay/1.0"}
+            )
             with urllib.request.urlopen(request, timeout=10) as response:
                 rows = json.load(response)
-                if not isinstance(rows, list) or any(not isinstance(row, dict) for row in rows):
+                if not isinstance(rows, list) or any(
+                    not isinstance(row, dict) for row in rows
+                ):
                     raise ValueError("unexpected feed shape")
                 feeds[mode] = {"date": response.headers.get("Date"), "rows": rows}
-        except (urllib.error.URLError, TimeoutError, OSError, ValueError,
-                json.JSONDecodeError) as exc:
+        except (
+            urllib.error.URLError,
+            http.client.HTTPException,
+            TimeoutError,
+            OSError,
+            ValueError,
+        ) as exc:
             errors[mode] = type(exc).__name__
     return feeds, errors
 
 
 def sample(root, now=None):
-    stem = now or datetime.now(timezone.utc)
+    stem = now or datetime.now(UTC)
+    if stem.utcoffset() is None:
+        raise ValueError("sample time must include a timezone")
     root = Path(root)
     root.mkdir(parents=True, exist_ok=True)
     feeds, errors = collect()
     frame = {"at": stem.isoformat(), "feeds": feeds, "errors": errors}
     path = root / f"sample-{stem.strftime('%Y%m%dT%H%M%SZ')}.json.gz"
     temporary = path.with_suffix(path.suffix + ".tmp")
-    temporary.write_bytes(gzip.compress(json.dumps(frame).encode()))
+    payload = json.dumps(frame, ensure_ascii=False).encode("utf-8")
+    temporary.write_bytes(gzip.compress(payload, mtime=0))
     temporary.replace(path)
     return {"saved": str(path), "captured": frame["at"],
             "feeds": sorted(feeds), "unavailable_feeds": sorted(set(MODES) - set(feeds)),
@@ -406,7 +458,7 @@ def main():
     args = parser.parse_args()
     try:
         if args.command == "replay":
-            cutoff = _parse_time(args.at) if args.at else datetime.now(timezone.utc)
+            cutoff = _parse_time(args.at) if args.at else datetime.now(UTC)
             result = replay(args.archive, args.station, cutoff)
             print(json.dumps(result, indent=2) if args.json else _text_replay(result))
         elif args.command == "conflicts":
@@ -417,7 +469,7 @@ def main():
             print(json.dumps(result, indent=2) if args.json else _text_coverage(result))
         else:
             print(json.dumps(sample(args.archive), indent=2))
-    except (OSError, KeyError, TypeError, ValueError) as error:
+    except (EOFError, OSError, KeyError, TypeError, ValueError) as error:
         parser.exit(1, f"{parser.prog}: {error}\n")
 
 
