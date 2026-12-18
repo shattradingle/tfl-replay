@@ -1,0 +1,127 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="only light">
+  <meta name="theme-color" content="#f4f1e8">
+  <title>tfl-replay archive explorer</title>
+  <meta name="description" content="Replay 198 captured TfL disruption snapshots by station and time.">
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Crect width='16' height='16' fill='%2314428c'/%3E%3Crect x='3' y='7' width='10' height='2' fill='%23fff'/%3E%3C/svg%3E">
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <header class="masthead">
+    <div class="wrap masthead-row">
+      <div>
+        <a class="wordmark" href="./">tfl-replay</a>
+        <p class="standfirst">49 hours of TfL disruption feeds, kept every 15 minutes and replayed station by station.</p>
+      </div>
+      <a class="repo-link" href="https://github.com/shattradingle/tfl-replay">source &amp; CLI ↗</a>
+    </div>
+  </header>
+
+  <main class="wrap">
+    <section aria-labelledby="coverage-title">
+      <div class="section-head">
+        <h2 id="coverage-title">Captured archive</h2>
+        <p id="meta-line" class="meta-line">Loading archive…</p>
+      </div>
+      <div class="panel coverage-panel">
+        <div id="coverage" class="coverage" role="img" aria-label="Archive snapshot coverage"></div>
+        <div class="coverage-axis" aria-hidden="true">
+          <span>15 Dec, 23:30</span>
+          <span>16 Dec, 12:00</span>
+          <span>17 Dec, 00:00</span>
+          <span>18 Dec, 00:45</span>
+        </div>
+        <p class="hint">
+          Each mark is one snapshot; click it to jump there.
+          <span class="key"><i class="swatch complete"></i>complete</span>
+          <span class="key"><i class="swatch failed"></i>failed feed</span>
+          <span class="key"><i class="swatch missing"></i>missing feed</span>
+        </p>
+      </div>
+    </section>
+
+    <section aria-labelledby="replay-title">
+      <div class="section-head">
+        <h2 id="replay-title">Replay a station</h2>
+        <p class="meta-line">Filtered from the same snapshots as the CLI</p>
+      </div>
+      <div class="panel">
+        <div class="controls">
+          <label class="field" for="station-select">
+            <span>Station</span>
+            <select id="station-select"></select>
+          </label>
+          <label class="field field-time" for="time-slider">
+            <span>Snapshot <output id="time-label"></output></span>
+            <input id="time-slider" type="range" min="0" max="197" value="94" step="1">
+          </label>
+          <div class="transport" role="group" aria-label="Playback controls">
+            <button id="prev-btn" type="button" aria-label="Previous snapshot">←</button>
+            <button id="play-btn" type="button">Play</button>
+            <button id="next-btn" type="button" aria-label="Next snapshot">→</button>
+          </div>
+        </div>
+
+        <div class="timeline-wrap">
+          <div class="timeline-labels" aria-hidden="true">
+            <span>15 Dec</span>
+            <span>16 Dec</span>
+            <span>17 Dec</span>
+            <span>18 Dec</span>
+          </div>
+          <div id="timeline" class="timeline" role="img" aria-label="State timeline for selected station"></div>
+          <div class="timeline-legend" aria-hidden="true">
+            <span><i class="swatch quiet"></i>no active notice</span>
+            <span><i class="swatch notice"></i>notice active</span>
+            <span><i class="swatch conflict"></i>conflict window</span>
+          </div>
+        </div>
+
+        <div class="state-grid">
+          <div>
+            <h3 id="state-heading">State at snapshot</h3>
+            <div id="feed-status" class="feed-status" aria-label="Feed capture status"></div>
+            <div id="notices"></div>
+          </div>
+          <aside id="conflict-box" class="conflict-box" aria-live="polite" hidden></aside>
+        </div>
+      </div>
+    </section>
+
+    <section aria-labelledby="findings-title">
+      <div class="section-head">
+        <h2 id="findings-title">What the archive caught</h2>
+        <p id="findings-meta" class="meta-line"></p>
+      </div>
+      <div id="episodes" class="episodes"></div>
+    </section>
+
+    <section class="notes" aria-labelledby="notes-title">
+      <h2 id="notes-title">How it works</h2>
+      <p>
+        A scheduled GitHub Action fetches the five TfL disruption endpoints every 15 minutes,
+        writes a gzipped snapshot, and runs the test suite. The CLI filters rows whose
+        <code>fromDate</code> and <code>toDate</code> cover the requested snapshot, then
+        collapses runs of identical state into events.
+      </p>
+      <p>
+        <code>conflicts</code> pairs step-free notices attached to the same station when one
+        says a place is unavailable and another recommends it, merging the same notice copied
+        across different station labels. It is a regex heuristic over what the feeds said, so
+        treat a hit as a lead to check, not travel advice.
+      </p>
+    </section>
+  </main>
+
+  <footer class="wrap site-footer">
+    <p>Powered by TfL Open Data. Contains OS data © Crown copyright and database rights 2016.</p>
+    <p><a href="https://github.com/shattradingle/tfl-replay">github.com/shattradingle/tfl-replay</a> · MIT</p>
+  </footer>
+
+  <script src="app.js"></script>
+</body>
+</html>

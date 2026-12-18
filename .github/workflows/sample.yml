@@ -26,7 +26,7 @@ jobs:
         run: python tfl_replay.py sample --archive archive
 
       - name: Run tests
-        run: python -m unittest -v test_tfl_replay
+        run: python -m unittest -v
 
       - name: Commit snapshot
         run: |

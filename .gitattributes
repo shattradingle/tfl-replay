@@ -1,0 +1,2 @@
+*.json.gz binary
+docs/data.json linguist-generated=true
