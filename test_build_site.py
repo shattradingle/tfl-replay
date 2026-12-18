@@ -16,6 +16,7 @@ class BuildSiteTests(unittest.TestCase):
         self.assertEqual(meta["missing_snapshots"], 31)
         self.assertEqual(meta["failed_snapshots"], 31)
         self.assertEqual(meta["interval_minutes"], 15)
+        self.assertEqual(len(self.data["stations"]), 91)
 
     def test_station_events_cover_every_snapshot(self):
         total = len(self.data["frames"])
@@ -46,6 +47,16 @@ class BuildSiteTests(unittest.TestCase):
         event = next(row for row in station["events"] if row["from"] <= 94 <= row["to"])
         self.assertTrue(event["notices"])
 
+    def test_wimbledon_and_unrelated_neighbours_stay_separate(self):
+        self.assertEqual(
+            self.stations["Wimbledon"]["labels"], ["Wimbledon Underground Station"]
+        )
+        self.assertEqual(
+            self.stations["Wimbledon Park"]["labels"],
+            ["Wimbledon Park Underground Station"],
+        )
+        self.assertEqual(self.stations["Moorgate"]["conflict_ids"], [])
+
     def test_episode_windows_have_replay_stations(self):
         self.assertEqual(len(self.data["episodes"]), 2)
         for episode in self.data["episodes"]:
@@ -53,6 +64,7 @@ class BuildSiteTests(unittest.TestCase):
             self.assertLessEqual(episode["from_index"], episode["to_index"])
             self.assertEqual(episode["incomplete_samples"], 0)
             self.assertTrue(episode["notices"])
+            self.assertNotIn("Moorgate Underground Station", episode["stations"])
 
 
 if __name__ == "__main__":

@@ -78,10 +78,12 @@ def _active_rows(item, needle):
     captured = item["captured"]
     for mode, feed in item["frame"]["feeds"].items():
         for row in feed.get("rows", []):
-            common = str(row.get("commonName", ""))
+            common = str(row.get("commonName") or "").strip()
+            if not common:
+                continue
             if needle and needle not in common.casefold():
                 continue
-            text = " ".join(str(row.get("description", "")).split())
+            text = " ".join(str(row.get("description") or "").split())
             if not text:
                 continue
             try:
@@ -209,14 +211,23 @@ def _station_base(name):
     return " ".join(base.split())
 
 
+def _station_tokens(name):
+    tokens = _station_base(name).split()
+    return tuple(tokens[1:] if tokens[:1] == ["london"] else tokens)
+
+
 def _same_station(first_names, second_names):
-    first_bases = [_station_base(name).split() for name in first_names]
-    second_bases = [_station_base(name).split() for name in second_names]
-    return any(
-        one and two and (set(one) <= set(two) or set(two) <= set(one))
-        for one in first_bases
-        for two in second_bases
-    )
+    first_bases = [_station_tokens(name) for name in first_names]
+    second_bases = [_station_tokens(name) for name in second_names]
+    return any(one and one == two for one in first_bases for two in second_bases)
+
+
+def _conflict_stations(first_names, second_names):
+    return {
+        name for name in first_names if _same_station({name}, second_names)
+    } | {
+        name for name in second_names if _same_station({name}, first_names)
+    }
 
 
 def _frame_notices(item, station):
@@ -256,6 +267,7 @@ def find_conflicts(root, station=None):
                 places = _pair_conflict(texts[first][0], texts[second][0])
                 if not places:
                     continue
+                labels = _conflict_stations(texts[first][1], texts[second][1])
                 pair = (first, second)
                 episode = active.get(pair)
                 if episode is None:
@@ -268,16 +280,14 @@ def find_conflicts(root, station=None):
                         "incomplete_samples": 0,
                         "places": [],
                         "notices": [texts[first][0], texts[second][0]],
-                        "stations": sorted(texts[first][1] | texts[second][1]),
+                        "stations": sorted(labels),
                     }
                 episode["last_observed"] = captured.isoformat()
                 episode["last_source"] = item["path"].name
                 episode["samples"] += 1
                 episode["incomplete_samples"] += int(incomplete)
                 episode["places"] = sorted(set(episode["places"]) | places)
-                episode["stations"] = sorted(
-                    set(episode["stations"]) | texts[first][1] | texts[second][1]
-                )
+                episode["stations"] = sorted(set(episode["stations"]) | labels)
                 current[pair] = episode
         for pair, episode in active.items():
             if pair not in current:
@@ -307,7 +317,7 @@ def coverage(root):
         "snapshots": len(frames),
         "first": frames[0]["captured"].isoformat() if frames else None,
         "last": frames[-1]["captured"].isoformat() if frames else None,
-        "interval_minutes": 15,
+        "interval_minutes": int(INTERVAL.total_seconds() // 60),
         "missing": gaps,
         "snapshots_with_missing_feeds": sum(
             1 for item in frames if set(MODES) - set(item["frame"]["feeds"])
@@ -349,6 +359,7 @@ def sample(root, now=None):
     stem = now or datetime.now(UTC)
     if stem.utcoffset() is None:
         raise ValueError("sample time must include a timezone")
+    stem = stem.astimezone(UTC)
     root = Path(root)
     root.mkdir(parents=True, exist_ok=True)
     feeds, errors = collect()

@@ -139,6 +139,7 @@ h3 {
   border-radius: 1px;
   padding: 0;
   min-width: 1px;
+  height: 100%;
   cursor: pointer;
 }
 

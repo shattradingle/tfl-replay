@@ -10,10 +10,10 @@ So I logged the five disruption feeds every 15 minutes for a bit over two days: 
 
 Two contradictions fell out of the first pass:
 
-- **Liverpool Street, 23:00–00:30 UTC on 16 Dec (7 samples).** One notice says step-free entry is via Broadgate and the alternative lift is in the Broadgate shops. Another says step-free access via the Broadgate entrance and Liverpool Street National Rail concourse is unavailable because of a faulty lift, and directs passengers to Moorgate.
+- **Liverpool Street, 23:00 UTC on 16 Dec – 00:30 UTC on 17 Dec (7 samples).** One notice says step-free entry is via Broadgate and the alternative lift is in the Broadgate shops. Another says step-free access via the Broadgate entrance and Liverpool Street National Rail concourse is unavailable because of a faulty lift, and directs passengers to Moorgate.
 - **London Bridge, 23:30 UTC on 15 Dec–06:30 UTC on 16 Dec (29 samples).** One notice sends passengers to Borough High Street for the Northern line after a Jubilee line lift fault. Another says Borough High Street and Northern line step-free access are unavailable and sends them to the National Rail concourse for the Jubilee line.
 
-Both windows start and end cleanly: the snapshots either side contain only one of the notices, and repeats of the same incident across feeds and station labels count once. There are also 31 snapshots with a missing or failed feed, including a nine-snapshot outage (slots 040–048) and slot 076 where every feed failed. The output reports those gaps instead of treating an empty feed as "no disruption".
+Each window is bounded in the archive: the Broadgate pair appears at slots 094–100 and is absent at 093 and 101, while the London Bridge pair starts on the first snapshot and ends at slot 028; at slot 029 the Jubilee notice was rewritten and the pair no longer conflicts. Repeats of the same incident across feeds and station labels count once. There are also 31 snapshots with a missing or failed feed, including a nine-snapshot outage (slots 040–048) and slot 076 where every feed failed. The output reports those gaps instead of treating an empty feed as "no disruption".
 
 ## CLI
 
@@ -56,7 +56,7 @@ Each snapshot is a gzipped JSON file:
 
 A row is active when `fromDate <= captured_at < toDate`. `replay` filters rows for the station, then collapses consecutive snapshots into events, starting a new event whenever the active notices, missing feeds or failed feeds change, or the archive jumps by more than 20 minutes. `requested_slot_observed` is false if the newest snapshot is more than 15 minutes older than the cutoff.
 
-`conflicts` looks at step-free notices in each snapshot, strips the leading station/headline prefix to merge duplicates, and pairs two notices attached to the same station when one says a place is unavailable and the other recommends that place. Station labels are normalised (`Liverpool Street Underground Station` and `London Liverpool Street Rail Station` are compared by base name). It's a regex heuristic on notice text, so treat a hit as a lead to check against the live feed rather than travel advice; it does not query the journey planner or claim a route was broken.
+`conflicts` looks at step-free notices in each snapshot, strips the leading station/headline prefix to merge duplicates, and pairs two notices attached to the same station when one says a place is unavailable and the other recommends that place. Station labels are normalised by stripping type words (`Underground`, `Rail`, `DLR`, `Overground`, `Elizabeth line`, `Station`) and a leading `London`, so `Liverpool Street Underground Station` and `London Liverpool Street Rail Station` pair while `Wimbledon` and `Wimbledon Park` stay distinct. It's a regex heuristic on notice text, so treat a hit as a lead to check against the live feed rather than travel advice; it does not query the journey planner or claim a route was broken.
 
 ## Explorer and development
 
@@ -67,7 +67,7 @@ python3 build_site.py
 python3 -m unittest -q
 ```
 
-`docs/data.json` is generated but committed so the page works without a build step in the browser. The scheduled workflow in `.github/workflows/sample.yml` runs at minutes 2/17/32/47, captures one snapshot into `archive/`, runs the tests and commits the snapshot. Tests always read the frozen fixture, so live captures can't change their results.
+`docs/data.json` is generated but committed so the page works without a build step in the browser. The scheduled workflow in `.github/workflows/sample.yml` runs at minutes 2/17/32/47, captures one snapshot into `archive/`, runs the tests and commits the snapshot. Live captures accumulate in `archive/`; the explorer and tests stay pinned to the frozen fixture, so they can't drift with the live feed.
 
 The archive format handles malformed snapshots and per-feed request failures explicitly; there are regression tests for both real conflict windows plus synthetic cases for expiry, cutoff boundaries, missing/failed feeds, label variants, negated advice, cross-station isolation, corrupt files, collection failures, coverage gaps, sampling, site generation and CLI output.
 

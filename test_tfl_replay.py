@@ -5,7 +5,7 @@ import sys
 import tempfile
 import unittest
 import urllib.error
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
 from unittest import mock
 
@@ -99,6 +99,17 @@ class RealArchiveTests(unittest.TestCase):
         self.assertIn("faulty lift", joined)
         self.assertIn("moorgate", joined)
         self.assertIn("Liverpool Street", episode["stations"])
+        self.assertNotIn("Moorgate Underground Station", episode["stations"])
+        self.assertEqual(episode["stations"], [
+            "Liverpool Street",
+            "Liverpool Street Underground Station",
+            "London Liverpool Street Rail Station",
+        ])
+        self.assertEqual(
+            replay_tool.find_conflicts(ARCHIVE, "  Liverpool Street  ")["episodes"],
+            [episode],
+        )
+        self.assertEqual(replay_tool.find_conflicts(ARCHIVE, "Moorgate")["episodes"], [])
 
     def test_london_bridge_conflict_episode(self):
         result = replay_tool.find_conflicts(ARCHIVE)
@@ -233,7 +244,7 @@ class SyntheticTests(unittest.TestCase):
         result = replay_tool.find_conflicts(self.root)
         self.assertEqual(len(result["episodes"]), 1)
         self.assertEqual(result["episodes"][0]["samples"], 1)
-        self.assertIn("Beta", result["episodes"][0]["stations"])
+        self.assertEqual(result["episodes"][0]["stations"], ["Alpha", "Alpha Station"])
 
     def test_different_stations_are_not_paired(self):
         start = BASE - timedelta(hours=1)
@@ -258,8 +269,14 @@ class SyntheticTests(unittest.TestCase):
         self.assertTrue(replay_tool._same_station(
             {"London Bridge Rail Station"}, {"London Bridge Underground Station"}
         ))
+        self.assertTrue(replay_tool._same_station(
+            {"Euston Underground Station"}, {"London Euston Rail Station"}
+        ))
         self.assertFalse(replay_tool._same_station(
             {"Bank Underground Station"}, {"Embankment Underground Station"}
+        ))
+        self.assertFalse(replay_tool._same_station(
+            {"Wimbledon Underground Station"}, {"Wimbledon Park Underground Station"}
         ))
 
     def test_station_label_variants_with_apostrophe_pair(self):
@@ -316,6 +333,50 @@ class SyntheticTests(unittest.TestCase):
         result = replay_tool.find_conflicts(self.root)
         self.assertEqual(len(result["episodes"]), 1)
         self.assertEqual(result["episodes"][0]["places"], ["Alpha"])
+
+    def test_conflict_station_list_excludes_unpaired_neighbour(self):
+        start = BASE - timedelta(hours=1)
+        end = BASE + timedelta(hours=1)
+        works = notice(
+            "Alpha Station: For step free access enter via the Alpha entrance.",
+            start,
+            end,
+            common="Alpha Station",
+        )
+        works_elsewhere = notice(
+            "Alpha Station: For step free access enter via the Alpha entrance.",
+            start,
+            end,
+            common="Beta Station",
+        )
+        fault = notice(
+            "Alpha Station: Step free access is not available via the Alpha entrance "
+            "due to a faulty lift.",
+            start,
+            end,
+            common="Alpha Station",
+        )
+        write_frame(self.root, BASE, {"tube": [works, works_elsewhere, fault]})
+        episodes = replay_tool.find_conflicts(self.root)["episodes"]
+        self.assertEqual(len(episodes), 1)
+        self.assertEqual(episodes[0]["stations"], ["Alpha Station"])
+
+    def test_blank_station_names_are_ignored(self):
+        start = BASE - timedelta(hours=1)
+        end = BASE + timedelta(hours=1)
+        works = notice("For step free access enter via the Alpha entrance.", start, end)
+        works["commonName"] = None
+        works["description"] = None
+        fault = notice(
+            "Step free access is not available via the Alpha entrance due to a faulty lift.",
+            start,
+            end,
+            common="  ",
+        )
+        write_frame(self.root, BASE, {"tube": [works, fault]})
+        self.assertEqual(replay_tool.find_conflicts(self.root)["episodes"], [])
+        item = replay_tool.load_archive(self.root)[0]
+        self.assertEqual(list(replay_tool._active_rows(item, None)), [])
 
     def test_station_filter_matches_common_name_only(self):
         row = notice(
@@ -435,6 +496,18 @@ class SyntheticTests(unittest.TestCase):
         loaded = replay_tool.load_archive(self.root)
         self.assertEqual(loaded[0]["captured"], BASE)
         self.assertIn("errors", loaded[0]["frame"])
+
+    def test_sample_normalises_timezone_to_utc(self):
+        original = replay_tool.collect
+        replay_tool.collect = lambda: ({}, {})
+        try:
+            shifted = BASE.astimezone(timezone(timedelta(hours=2)))
+            result = replay_tool.sample(self.root, shifted)
+        finally:
+            replay_tool.collect = original
+        saved = Path(result["saved"])
+        self.assertEqual(saved.name, "sample-20261215T233000Z.json.gz")
+        self.assertEqual(replay_tool.load_archive(self.root)[0]["captured"], BASE)
 
     def test_empty_archive(self):
         result = replay_tool.coverage(self.root)
