@@ -1,0 +1,33 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "tfl-replay"
+version = "0.1.0"
+description = "Replay archived TfL disruption feeds by station and time and surface contradictory step-free notices."
+readme = "README.md"
+license = "MIT"
+requires-python = ">=3.11"
+authors = [{ name = "Zahin Hossain" }]
+keywords = ["tfl", "london", "transport", "open-data", "accessibility"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+]
+dependencies = []
+
+[project.urls]
+Homepage = "https://shattradingle.github.io/tfl-replay/"
+Repository = "https://github.com/shattradingle/tfl-replay"
+
+[project.scripts]
+tfl-replay = "tfl_replay:main"
+
+[tool.setuptools]
+py-modules = ["tfl_replay", "build_site"]
